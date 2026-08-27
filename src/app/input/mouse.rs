@@ -966,6 +966,22 @@ impl AppState {
                 }
             }
 
+            // Wheeling over a pane border (the pane label bar) cycles focus
+            // between panes. Wheeling inside pane content keeps scrolling the
+            // terminal below.
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if !in_sidebar && self.pane_at(mouse.column, mouse.row).is_none() =>
+            {
+                if let Some(info) = self.pane_frame_at(mouse.column, mouse.row).cloned() {
+                    self.selection = None;
+                    self.selection_autoscroll = None;
+                    return self.wheel_pane_cycle_action(mouse.kind, info.id);
+                }
+                self.selection = None;
+                self.selection_autoscroll = None;
+                self.handle_terminal_wheel(terminal_runtimes, mouse);
+            }
+
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                 if !in_sidebar && self.scroll_selection_with_wheel(terminal_runtimes, mouse) => {}
 
@@ -983,24 +999,18 @@ impl AppState {
                 }
             }
 
+            // The sidebar wheel switches focus directly: workspace rows cycle
+            // workspaces and agent rows cycle panes, without scrolling the
+            // lists first.
             MouseEventKind::ScrollUp if in_sidebar => {
                 let agent_area = self.agent_panel_rect();
                 let over_agent_panel = agent_area != Rect::default()
                     && mouse.row >= agent_area.y
                     && mouse.row < agent_area.y + agent_area.height;
                 if over_agent_panel {
-                    if crate::ui::should_show_scrollbar(crate::ui::agent_panel_scroll_metrics(
-                        self, agent_area,
-                    )) {
-                        self.scroll_agent_panel(-1);
-                    }
-                } else if crate::ui::should_show_scrollbar(
-                    crate::ui::workspace_list_scroll_metrics(self, self.workspace_list_rect()),
-                ) {
-                    self.scroll_workspace_list(-1);
-                } else {
-                    self.move_selected_workspace_by_visible_delta(-1);
+                    return self.wheel_agent_entry_action(-1);
                 }
+                return self.wheel_workspace_action(-1);
             }
             MouseEventKind::ScrollDown if in_sidebar => {
                 let agent_area = self.agent_panel_rect();
@@ -1008,18 +1018,9 @@ impl AppState {
                     && mouse.row >= agent_area.y
                     && mouse.row < agent_area.y + agent_area.height;
                 if over_agent_panel {
-                    if crate::ui::should_show_scrollbar(crate::ui::agent_panel_scroll_metrics(
-                        self, agent_area,
-                    )) {
-                        self.scroll_agent_panel(1);
-                    }
-                } else if crate::ui::should_show_scrollbar(
-                    crate::ui::workspace_list_scroll_metrics(self, self.workspace_list_rect()),
-                ) {
-                    self.scroll_workspace_list(1);
-                } else {
-                    self.move_selected_workspace_by_visible_delta(1);
+                    return self.wheel_agent_entry_action(1);
                 }
+                return self.wheel_workspace_action(1);
             }
 
             MouseEventKind::Moved if self.mode == Mode::ContextMenu => {
@@ -1747,6 +1748,84 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Cycle the focused workspace with a sidebar wheel notch.
+    fn wheel_workspace_action(&self, delta: isize) -> Option<MouseAction> {
+        let order = self.visible_workspace_order();
+        if order.is_empty() {
+            return None;
+        }
+        let current = self.active.unwrap_or(self.selected);
+        let current_pos = order.iter().position(|idx| *idx == current).unwrap_or(0);
+        let len = order.len();
+        let target = if delta < 0 {
+            order[(current_pos + len - 1) % len]
+        } else {
+            order[(current_pos + 1) % len]
+        };
+        (target != current).then_some(MouseAction::FocusWorkspace { ws_idx: target })
+    }
+
+    /// Cycle the focused pane (an agent panel entry) with a sidebar wheel notch.
+    fn wheel_agent_entry_action(&self, delta: isize) -> Option<MouseAction> {
+        let entries = crate::ui::agent_panel_entries(self);
+        if entries.is_empty() {
+            return None;
+        }
+        let current_pos = self
+            .active
+            .and_then(|ws_idx| self.workspaces.get(ws_idx))
+            .and_then(|ws| ws.focused_pane_id())
+            .and_then(|pane_id| {
+                entries
+                    .iter()
+                    .position(|entry| Some(entry.ws_idx) == self.active && entry.pane_id == pane_id)
+            });
+        let len = entries.len();
+        let target_idx = match current_pos {
+            Some(current_pos) => {
+                if delta < 0 {
+                    (current_pos + len - 1) % len
+                } else {
+                    (current_pos + 1) % len
+                }
+            }
+            None => 0,
+        };
+        let entry = entries.get(target_idx)?;
+        Some(MouseAction::FocusPane {
+            ws_idx: entry.ws_idx,
+            pane_id: entry.pane_id,
+        })
+    }
+
+    /// Cycle focus between the panes of the active tab, anchored on the pane
+    /// whose border the wheel hovered.
+    fn wheel_pane_cycle_action(
+        &self,
+        kind: MouseEventKind,
+        hovered: crate::layout::PaneId,
+    ) -> Option<MouseAction> {
+        let ws_idx = self.active?;
+        let ws = self.workspaces.get(ws_idx)?;
+        let tab = ws.tabs.get(ws.active_tab_index())?;
+        let ids = tab.layout.pane_ids();
+        if ids.len() <= 1 {
+            return None;
+        }
+        let pos = ids.iter().position(|id| *id == hovered)?;
+        let len = ids.len();
+        let next = match kind {
+            MouseEventKind::ScrollUp => (pos + len - 1) % len,
+            MouseEventKind::ScrollDown => (pos + 1) % len,
+            _ => return None,
+        };
+        let pane_id = *ids.get(next)?;
+        if pane_id == hovered {
+            return None;
+        }
+        Some(MouseAction::FocusPane { ws_idx, pane_id })
     }
 
     fn pane_mouse_position(
@@ -4395,6 +4474,138 @@ mod tests {
         ));
 
         assert_eq!(app.state.workspaces[0].active_tab, 0);
+    }
+
+    #[test]
+    fn wheel_over_workspace_list_cycles_workspace_focus() {
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = vec![
+            Workspace::test_new("one"),
+            Workspace::test_new("two"),
+            Workspace::test_new("three"),
+        ];
+        app.state.ensure_test_terminals();
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let list = app.state.workspace_list_rect();
+        assert_ne!(list, Rect::default());
+
+        for expected in [1usize, 2, 0, 1] {
+            app.handle_mouse(mouse(MouseEventKind::ScrollDown, list.x + 1, list.y + 1));
+            assert_eq!(app.state.active, Some(expected));
+        }
+
+        app.handle_mouse(mouse(MouseEventKind::ScrollUp, list.x + 1, list.y + 1));
+        assert_eq!(app.state.active, Some(0));
+    }
+
+    #[test]
+    fn wheel_over_agent_panel_cycles_workspace_focus() {
+        let mut app = app_for_mouse_test();
+        app.state.workspaces = vec![Workspace::test_new("one"), Workspace::test_new("two")];
+        app.state.ensure_test_terminals();
+        // The agent panel lists agent panes only; give every workspace one.
+        for ws in app.state.workspaces.iter() {
+            let terminal_id = ws.tabs[0].panes[&ws.tabs[0].root_pane]
+                .attached_terminal_id
+                .clone();
+            app.state
+                .terminals
+                .get_mut(&terminal_id)
+                .unwrap()
+                .detected_agent = Some(Agent::Claude);
+        }
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+
+        crate::ui::compute_view(&mut app.state, Rect::new(0, 0, 106, 20));
+        let detail_area = app.state.agent_panel_rect();
+        assert_ne!(detail_area, Rect::default());
+        assert_eq!(crate::ui::agent_panel_entries(&app.state).len(), 2);
+
+        app.handle_mouse(mouse(
+            MouseEventKind::ScrollDown,
+            detail_area.x + 1,
+            detail_area.y + 1,
+        ));
+        assert_eq!(app.state.active, Some(1));
+
+        app.handle_mouse(mouse(
+            MouseEventKind::ScrollDown,
+            detail_area.x + 1,
+            detail_area.y + 1,
+        ));
+        assert_eq!(app.state.active, Some(0));
+
+        app.handle_mouse(mouse(
+            MouseEventKind::ScrollUp,
+            detail_area.x + 1,
+            detail_area.y + 1,
+        ));
+        assert_eq!(app.state.active, Some(1));
+    }
+
+    #[test]
+    fn wheel_over_pane_border_cycles_pane_focus_and_content_wheel_keeps_scrollback() {
+        let mut app = app_for_mouse_test();
+        let mut ws = Workspace::test_new("one");
+        let first_pane = ws.tabs[0].layout.focused();
+        let second_pane = ws.test_split(Direction::Horizontal);
+
+        let borders = ratatui::widgets::Borders::ALL;
+        let first = PaneInfo {
+            id: first_pane,
+            rect: Rect::new(26, 2, 40, 18),
+            inner_rect: Rect::new(27, 3, 38, 16),
+            scrollbar_rect: None,
+            borders,
+            is_focused: true,
+        };
+        let second = PaneInfo {
+            id: second_pane,
+            rect: Rect::new(66, 2, 40, 18),
+            inner_rect: Rect::new(67, 3, 38, 16),
+            scrollbar_rect: None,
+            borders,
+            is_focused: false,
+        };
+
+        app.state.workspaces = vec![ws];
+        app.state.active = Some(0);
+        app.state.selected = 0;
+        app.state.mode = Mode::Terminal;
+        app.state.view.pane_infos = vec![first.clone(), second.clone()];
+
+        // Wheel on the first pane's border cycles focus to the second pane.
+        app.handle_mouse(mouse(
+            MouseEventKind::ScrollDown,
+            first.rect.x + 2,
+            first.rect.y,
+        ));
+        assert_eq!(
+            app.state.workspaces[0].tabs[0].layout.focused(),
+            second_pane
+        );
+
+        // Wheel up over the second pane's border returns focus to the first pane.
+        app.handle_mouse(mouse(
+            MouseEventKind::ScrollUp,
+            second.rect.x + 2,
+            second.rect.y,
+        ));
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.focused(), first_pane);
+
+        // Wheeling inside pane content does not change pane focus.
+        app.handle_mouse(mouse(
+            MouseEventKind::ScrollDown,
+            second.inner_rect.x + 2,
+            second.inner_rect.y + 2,
+        ));
+        assert_eq!(app.state.workspaces[0].tabs[0].layout.focused(), first_pane);
     }
 
     #[test]
