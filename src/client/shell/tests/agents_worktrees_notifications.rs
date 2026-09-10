@@ -539,22 +539,29 @@ fn agent_sidebar_honors_priority_symbols_tokens_and_stable_hits() {
         Some("pane_2")
     );
     let body = state.hits.agent_body;
-    state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
+    let wheel = state.handle_raw_events(vec![RawInputEvent::Mouse(crossterm::event::MouseEvent {
         kind: MouseEventKind::ScrollDown,
         column: body.x,
         row: body.y,
         modifiers: KeyModifiers::empty(),
     })]);
-    state
-        .compose(106, 10)
-        .expect("scrolled agent sidebar frame");
+    // The agent panel wheel cycles agent focus instead of scrolling the list:
+    // from the focused pane_1 the next agent is pane_2.
+    assert!(wheel.actions.iter().any(|action| match action {
+        ClientShellAction::Endpoint { request, .. } => matches!(
+            &request.method,
+            crate::api::schema::Method::PaneFocus(target) if target.pane_id == "pane_2"
+        ),
+        _ => false,
+    }));
+    state.compose(106, 10).expect("wheel agent sidebar frame");
     assert_eq!(
         state
             .hits
             .agents
             .first()
             .map(|(_, pane_id)| pane_id.as_str()),
-        Some("pane_1")
+        Some("pane_2")
     );
 
     state.sidebar_collapsed = true;
