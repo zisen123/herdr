@@ -52,7 +52,10 @@ impl ClientContextMenuOverlay {
                 right_click_passthrough,
                 ..
             } => {
-                let mut items = vec![item("Rename pane", Action::RenamePane)];
+                let mut items = vec![
+                    item("New tab", Action::NewTab),
+                    item("Rename pane", Action::RenamePane),
+                ];
                 if *has_manual_label {
                     items.push(item("Clear pane name", Action::ClearPaneName));
                 }
@@ -382,6 +385,49 @@ impl ClientShellState {
         };
 
         match action {
+            ClientContextMenuAction::NewTab => {
+                self.push_endpoint_method(
+                    Method::PaneFocus(PaneTarget {
+                        pane_id: pane_id.clone(),
+                    }),
+                    outcome,
+                );
+                if self.config.prompt_new_tab_name {
+                    let default_name = (self
+                        .snapshot
+                        .as_deref()
+                        .map(|snapshot| {
+                            snapshot
+                                .tabs
+                                .iter()
+                                .filter(|tab| tab.workspace_id == workspace_id)
+                                .count()
+                        })
+                        .unwrap_or(0)
+                        + 1)
+                    .to_string();
+                    self.overlay = Some(ClientShellOverlay::Rename(ClientRenameOverlay {
+                        title: "new tab",
+                        input: default_name.clone(),
+                        replace_on_type: true,
+                        target: ClientRenameTarget::NewTab {
+                            workspace_id,
+                            default_name,
+                        },
+                    }));
+                } else {
+                    self.push_endpoint_method(
+                        Method::TabCreate(crate::api::schema::TabCreateParams {
+                            workspace_id: Some(workspace_id),
+                            cwd: None,
+                            focus: true,
+                            label: None,
+                            env: Default::default(),
+                        }),
+                        outcome,
+                    );
+                }
+            }
             ClientContextMenuAction::RenamePane => {
                 let label = self.snapshot.as_deref().and_then(|snapshot| {
                     snapshot
