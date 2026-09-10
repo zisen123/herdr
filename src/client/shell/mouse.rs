@@ -1778,39 +1778,34 @@ impl ClientShellState {
                     outcome,
                 );
             }
+            // The sidebar wheel switches focus directly: workspace rows cycle
+            // workspaces and agent rows cycle agent panes, instead of
+            // scrolling the lists first.
             MouseEventKind::ScrollUp if super::contains(self.hits.agent_body, point) => {
-                let next = self.agent_scroll.saturating_sub(1);
-                if next != self.agent_scroll {
-                    self.agent_scroll = next;
-                    outcome.repaint = true;
-                }
+                self.record_binding(
+                    crate::input::KeybindMatch::Action(crate::input::KeybindAction::PreviousAgent),
+                    outcome,
+                );
             }
             MouseEventKind::ScrollDown if super::contains(self.hits.agent_body, point) => {
-                let next = self
-                    .agent_scroll
-                    .saturating_add(1)
-                    .min(self.hits.agent_max_scroll);
-                if next != self.agent_scroll {
-                    self.agent_scroll = next;
-                    outcome.repaint = true;
-                }
+                self.record_binding(
+                    crate::input::KeybindMatch::Action(crate::input::KeybindAction::NextAgent),
+                    outcome,
+                );
             }
             MouseEventKind::ScrollUp if super::contains(self.hits.workspace_body, point) => {
-                let next = self.workspace_scroll.saturating_sub(1);
-                if next != self.workspace_scroll {
-                    self.workspace_scroll = next;
-                    outcome.repaint = true;
-                }
+                self.record_binding(
+                    crate::input::KeybindMatch::Action(
+                        crate::input::KeybindAction::PreviousWorkspace,
+                    ),
+                    outcome,
+                );
             }
             MouseEventKind::ScrollDown if super::contains(self.hits.workspace_body, point) => {
-                let next = self
-                    .workspace_scroll
-                    .saturating_add(1)
-                    .min(self.hits.workspace_max_scroll);
-                if next != self.workspace_scroll {
-                    self.workspace_scroll = next;
-                    outcome.repaint = true;
-                }
+                self.record_binding(
+                    crate::input::KeybindMatch::Action(crate::input::KeybindAction::NextWorkspace),
+                    outcome,
+                );
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.selection.take().is_some() {
@@ -2193,6 +2188,54 @@ impl ClientShellState {
                     .cloned()
                 {
                     self.push_pane_mouse_event(&hit, mouse, mouse.modifiers, outcome);
+                }
+            }
+            // Wheeling over a pane border (frame or title bar) cycles focus
+            // between the panes of the active tab. Wheeling inside pane
+            // content keeps scrolling the terminal below.
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if self.hits.panes.iter().any(|hit| {
+                    super::contains(hit.rect, point) && !super::contains(hit.inner_rect, point)
+                }) =>
+            {
+                let hovered = self
+                    .hits
+                    .panes
+                    .iter()
+                    .find(|hit| {
+                        super::contains(hit.rect, point) && !super::contains(hit.inner_rect, point)
+                    })
+                    .cloned();
+                if let Some(hovered) = hovered {
+                    let panes = self
+                        .hits
+                        .panes
+                        .iter()
+                        .filter(|hit| !hit.popup)
+                        .map(|hit| hit.pane_id.clone())
+                        .collect::<Vec<_>>();
+                    let len = panes.len();
+                    if len > 1 {
+                        if let Some(pos) =
+                            panes.iter().position(|pane_id| *pane_id == hovered.pane_id)
+                        {
+                            let next = match mouse.kind {
+                                MouseEventKind::ScrollUp => (pos + len - 1) % len,
+                                MouseEventKind::ScrollDown => (pos + 1) % len,
+                                _ => pos,
+                            };
+                            if next != pos {
+                                self.push_endpoint_method(
+                                    crate::api::schema::Method::PaneFocus(
+                                        crate::api::schema::PaneTarget {
+                                            pane_id: panes[next].clone(),
+                                        },
+                                    ),
+                                    outcome,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             MouseEventKind::ScrollUp
